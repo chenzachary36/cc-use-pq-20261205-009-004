@@ -55,7 +55,12 @@ export function inspectNotice(q, route, rawReference, rawRevision = null) {
   const row = previousNotice(q, route.name, reference, revision);
   if (!row) return null;
   const inbound = q.get('SELECT digest,outcome,receipt_digest FROM inbound WHERE route=? AND seq=?', route.name, row.seq);
-  requireThat(inbound?.outcome === 'applied' && inbound.receipt_digest,
+  const archived = inbound ? null
+    : q.get('SELECT digest,outcome,receipt_digest FROM retired_inbound WHERE route=? AND seq=?', route.name, row.seq);
+  const evidenceRow = inbound ?? archived;
+  requireThat(evidenceRow?.outcome === 'applied' && evidenceRow.receipt_digest,
     'notice-integrity', 'Stored notice has no corresponding accepted delivery');
-  return { route: route.name, entry: checkedNotice(row), evidence: { sequence: row.seq, envelope: inbound.digest, receipt: inbound.receipt_digest } };
+  return { route: route.name, entry: checkedNotice(row),
+    evidence: { sequence: row.seq, envelope: evidenceRow.digest, receipt: evidenceRow.receipt_digest,
+      retired: !!archived } };
 }

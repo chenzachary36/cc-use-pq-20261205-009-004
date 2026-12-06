@@ -23,7 +23,6 @@ function summary(q, route, now) {
     nextUnconfirmedDeadline: aggregate.first_deadline,
   };
 }
-
 function selected(q, route, after, limit) {
   return q.all(`SELECT o.seq, o.digest, o.sent_at, o.expires_at, c.outcome, c.learned_at
     FROM outgoing o LEFT JOIN confirmations c USING(route, seq)
@@ -62,6 +61,7 @@ export function inspectDispatchQueue(db, context, routeName, after, limit, now) 
       at: now,
       sentThrough: state.head_seq,
       confirmedThrough: state.confirmed_seq,
+      retiredThrough: state.retired_seq,
       availableSlots: route.maxOpen - (state.head_seq - state.confirmed_seq),
       ...counts,
       positions: rows.map(row => describe(row, now)),

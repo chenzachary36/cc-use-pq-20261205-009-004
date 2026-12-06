@@ -1,5 +1,5 @@
-export const APPLICATION = 0x56455831;
-export const VERSION = 1;
+export const APPLICATION = 0x56455431;
+export const VERSION = 2;
 
 export const SCHEMA = `
 CREATE TABLE identity (
@@ -15,6 +15,7 @@ CREATE TABLE routes (
   head_seq INTEGER NOT NULL DEFAULT 0 CHECK (head_seq >= 0),
   head_digest TEXT NOT NULL,
   confirmed_seq INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_seq >= 0 AND confirmed_seq <= head_seq),
+  retired_seq INTEGER NOT NULL DEFAULT 0 CHECK (retired_seq >= 0 AND retired_seq <= head_seq),
   CHECK (side = 'sender' OR confirmed_seq = 0)
 ) STRICT;
 CREATE TABLE outgoing (
@@ -66,8 +67,54 @@ CREATE TABLE notices (
   entry TEXT NOT NULL,
   seq INTEGER NOT NULL,
   PRIMARY KEY(route, reference, revision),
-  UNIQUE(route, seq),
-  FOREIGN KEY(route, seq) REFERENCES inbound(route, seq)
+  UNIQUE(route, seq)
+) STRICT;
+-- A completed interval is retired together: the rows above keep only the still-open
+-- tail. Compact terminal evidence remains available without the sealed full text.
+CREATE TABLE retirements (
+  route TEXT NOT NULL,
+  through_seq INTEGER NOT NULL,
+  from_seq INTEGER NOT NULL,
+  anchor_digest TEXT NOT NULL,
+  initiator TEXT NOT NULL,
+  proposal_digest TEXT NOT NULL UNIQUE,
+  proposal_document TEXT NOT NULL,
+  attestation_digest TEXT NOT NULL UNIQUE,
+  attestation_document TEXT NOT NULL,
+  reclaimed_at INTEGER NOT NULL,
+  PRIMARY KEY (route, through_seq),
+  FOREIGN KEY (route) REFERENCES routes(name)
+) STRICT;
+CREATE TABLE retired_outgoing (
+  route TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  entry_digest TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  operation TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  PRIMARY KEY (route, seq)
+) STRICT;
+CREATE TABLE retired_confirmations (
+  route TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  document TEXT NOT NULL,
+  learned_at INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  PRIMARY KEY (route, seq)
+) STRICT;
+CREATE TABLE retired_inbound (
+  route TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  arrived_at INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  receipt TEXT NOT NULL,
+  receipt_digest TEXT NOT NULL UNIQUE,
+  decided_at INTEGER NOT NULL,
+  PRIMARY KEY (route, seq)
 ) STRICT;
 CREATE TABLE audit (
   number INTEGER PRIMARY KEY CHECK(number > 0),
@@ -85,4 +132,6 @@ CREATE INDEX route_audit ON audit(route, number);
 CREATE INDEX audit_position ON audit(route, seq, envelope, event);
 CREATE INDEX outstanding_receipts ON inbound(route, seq) WHERE receipt IS NOT NULL;
 CREATE INDEX pending_inbound ON inbound(route, seq) WHERE outcome IS NULL;
+CREATE INDEX retired_dispatch_lookup ON retired_outgoing(route, operation);
+CREATE INDEX retired_inbox_digest ON retired_inbound(route, digest);
 `;

@@ -4,36 +4,58 @@ import { auditPage, verifyAuditLedger } from '../storage/audit.js';
 import { routeState } from '../storage/database.js';
 import { dispatchStatus } from './dispatch.js';
 import { intakeStatus } from './intake.js';
+import { lastRetirement } from './retirement.js';
 import { reconcileReceiver, reconcileSender } from './reconcile.js';
 
+function retirementState(q, route, state) {
+  const last = lastRetirement(q, route.name);
+  const retiredThrough = last?.through_seq ?? 0;
+  const anchor = last?.anchor_digest ?? GENESIS;
+  requireThat(retiredThrough === state.retired_seq && (retiredThrough === 0 || anchor !== GENESIS),
+    'retirement-evidence', 'Stored retirement frontier is inconsistent');
+  return { retiredThrough, anchor };
+}
+
 function senderView(q, route, state) {
+  const { retiredThrough, anchor } = retirementState(q, route, state);
   const tail = q.get('SELECT seq,digest FROM outgoing WHERE route=? ORDER BY seq DESC LIMIT 1', route.name);
-  requireThat((tail?.seq ?? 0) === state.head_seq && (tail?.digest ?? GENESIS) === state.head_digest,
+  requireThat((tail?.seq ?? retiredThrough) === state.head_seq &&
+    (tail?.digest ?? anchor) === state.head_digest,
     'outbox-integrity', 'Send frontier differs from the last queued envelope');
+  const archivedCount = q.get('SELECT count(*) AS count FROM retired_outgoing WHERE route=?', route.name).count;
+  requireThat(archivedCount === retiredThrough, 'retirement-evidence',
+    'Archived dispatch count does not match the retirement frontier');
   const counts = q.get(`SELECT count(*) AS total, count(c.seq) AS confirmed,
     min(CASE WHEN c.seq IS NULL THEN o.seq END) AS firstMissing
     FROM outgoing o LEFT JOIN confirmations c ON c.route=o.route AND c.seq=o.seq WHERE o.route=?`, route.name);
-  const expected = counts.firstMissing === null ? state.head_seq : counts.firstMissing - 1;
-  requireThat(counts.total === state.head_seq && expected === state.confirmed_seq,
+  const liveContiguous = counts.firstMissing === null
+    ? retiredThrough + counts.total : counts.firstMissing - 1;
+  requireThat(counts.total === state.head_seq - retiredThrough && liveContiguous === state.confirmed_seq,
     'outbox-integrity', 'Dispatch positions or confirmation frontier are inconsistent');
   return {
-    sentThrough: state.head_seq, confirmedThrough: state.confirmed_seq,
+    sentThrough: state.head_seq, confirmedThrough: state.confirmed_seq, retiredThrough,
     unconfirmed: counts.total - counts.confirmed, sendCapacity: route.maxOpen - (state.head_seq - state.confirmed_seq),
     head: state.head_digest,
   };
 }
 
 function receiverView(q, route, state) {
+  const { retiredThrough, anchor } = retirementState(q, route, state);
+  const archived = q.get('SELECT count(*) AS count, count(DISTINCT outcome) AS kinds FROM retired_inbound WHERE route=?',
+    route.name);
+  requireThat(archived.count === retiredThrough, 'retirement-evidence',
+    'Archived intake count does not match the retirement frontier');
   const outcomes = q.all(`SELECT outcome, count(*) AS count FROM inbound WHERE route=? AND outcome IS NOT NULL
     GROUP BY outcome ORDER BY outcome`, route.name);
   const completed = outcomes.reduce((total, item) => total + item.count, 0);
   const tail = q.get('SELECT seq,digest FROM inbound WHERE route=? AND outcome IS NOT NULL ORDER BY seq DESC LIMIT 1', route.name);
-  requireThat(completed === state.head_seq && (tail?.seq ?? 0) === state.head_seq &&
-    (tail?.digest ?? GENESIS) === state.head_digest, 'inbox-integrity', 'Receive frontier differs from the decided history');
+  requireThat(completed === state.head_seq - retiredThrough &&
+    (tail?.seq ?? retiredThrough) === state.head_seq && (tail?.digest ?? anchor) === state.head_digest,
+    'inbox-integrity', 'Receive frontier differs from the decided history');
   const waiting = q.all('SELECT seq AS sequence,digest FROM inbound WHERE route=? AND outcome IS NULL ORDER BY seq', route.name);
   requireThat(waiting.every(item => item.sequence > state.head_seq + 1 && item.sequence - state.head_seq <= route.maxGap + 1),
     'inbox-integrity', 'Pending positions do not fit the receive window');
-  return { processedThrough: state.head_seq, head: state.head_digest, waiting, outcomes };
+  return { processedThrough: state.head_seq, retiredThrough, head: state.head_digest, waiting, outcomes };
 }
 
 export function inspectRoute(db, context, rawName) {

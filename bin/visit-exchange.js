@@ -9,7 +9,7 @@ const OPTIONS = {
   db: { type: 'string' }, directory: { type: 'string' }, credentials: { type: 'string' },
   input: { type: 'string' }, output: { type: 'string' }, route: { type: 'string' }, sequence: { type: 'string' },
   after: { type: 'string' }, limit: { type: 'string' }, reference: { type: 'string' },
-  revision: { type: 'string' }, head: { type: 'string' },
+  revision: { type: 'string' }, head: { type: 'string' }, through: { type: 'string' },
 };
 const COMMON = ['db', 'directory', 'credentials'];
 
@@ -57,6 +57,9 @@ const COMMANDS = {
   confirmations: { needed: ['route'], extra: ['after', 'limit'], fn: (api, args) => api.confirmations(args.route,
     count(args.after, 'after', 0), count(args.limit, 'limit', 32)) },
   confirm: { needed: ['input'], fn: (api, args) => api.confirm(readDocument(args.input, 'confirmations')) },
+  retire: { needed: ['route', 'through'], fn: (api, args) => api.retire(args.route, count(args.through, 'through')) },
+  answerRetirement: { needed: ['input'], fn: (api, args) => api.answerRetirement(readDocument(args.input, 'retirement proposal')) },
+  acceptRetirement: { needed: ['input'], fn: (api, args) => api.acceptRetirement(readDocument(args.input, 'retirement attestation')) },
   route: { needed: ['route'], fn: (api, args) => api.route(args.route) },
   position: { needed: ['route', 'sequence'], fn: (api, args) => api.position(args.route, count(args.sequence, 'sequence')) },
   notice: { needed: ['route', 'reference'], extra: ['revision'], fn: (api, args) => api.notice(args.route, args.reference,

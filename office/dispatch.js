@@ -25,6 +25,15 @@ export function issue(db, context, raw, now) {
   const fingerprint = digest(entry);
   const ttl = int(raw.lifetime ?? route.lifetimeMs, 'requested lifetime', 1, route.lifetimeMs);
   return db.write(now, q => {
+    const retiredOperation = q.get('SELECT * FROM retired_outgoing WHERE route=? AND operation=?',
+      route.name, operation);
+    if (retiredOperation) {
+      // The full sealed envelope was reclaimed after a bilateral retirement. The
+      // operation is terminal; re-issuing it must explain the archived outcome rather
+      // than reconstruct or re-book the deleted envelope.
+      return { route: route.name, sequence: retiredOperation.seq, digest: retiredOperation.digest,
+        outcome: retiredOperation.outcome, retired: true, duplicate: true };
+    }
     const prior = q.get('SELECT * FROM outgoing WHERE route=? AND operation=?', route.name, operation);
     if (prior) {
       requireThat(prior.entry_digest === fingerprint && prior.expires_at - prior.sent_at === ttl,
@@ -62,6 +71,16 @@ export function exportOutgoing(db, context, name, limit, after = 0) {
 
 function recognize(q, context, item, now) {
   const { body, route, fingerprint } = item;
+  const retired = q.get('SELECT * FROM retired_outgoing WHERE route=? AND seq=?', route.name, body.sequence);
+  if (retired) {
+    // A replayed receipt for a retired position must match the archived terminal proof.
+    const archived = q.get('SELECT digest, outcome FROM retired_confirmations WHERE route=? AND seq=?',
+      route.name, body.sequence);
+    requireThat(archived && archived.digest === fingerprint && archived.outcome === body.outcome &&
+      body.envelope === retired.digest, 'retirement-evidence',
+      'Retired position already holds different terminal evidence');
+    return { route: route.name, sequence: body.sequence, outcome: body.outcome, retired: true, duplicate: true };
+  }
   const outgoing = q.get('SELECT * FROM outgoing WHERE route=? AND seq=?', route.name, body.sequence);
   requireThat(outgoing, 'unknown-confirmation', 'Confirmation is for an unknown dispatch');
   const stored = storedEnvelope(context, outgoing);
@@ -103,6 +122,18 @@ export function importConfirmations(db, context, raw, now) {
 
 export function dispatchStatus(q, context, route, rawSequence) {
   const seq = int(rawSequence, 'sequence', 1);
+  const retired = q.get('SELECT * FROM retired_outgoing WHERE route=? AND seq=?', route.name, seq);
+  if (retired) {
+    const proof = q.get('SELECT * FROM retired_confirmations WHERE route=? AND seq=?', route.name, seq);
+    requireThat(proof, 'outbox-integrity', 'Retired dispatch is missing its archived receipt');
+    const checked = authenticateConfirmation(context, parse(proof.document, 'archived confirmation', MAX_RECEIPT));
+    requireThat(proof.digest === checked.fingerprint && proof.outcome === checked.body.outcome &&
+      checked.body.envelope === retired.digest, 'outbox-integrity',
+      'Archived confirmation no longer matches the recorded receipt');
+    return { route: route.name, sequence: seq, digest: retired.digest,
+      issuedAt: retired.sent_at, expiresAt: retired.expires_at, retired: true,
+      confirmed: { digest: proof.digest, outcome: checked.body.outcome, decidedAt: checked.body.decidedAt } };
+  }
   const outbox = q.get('SELECT * FROM outgoing WHERE route=? AND seq=?', route.name, seq);
   if (!outbox) return null;
   const item = storedEnvelope(context, outbox);

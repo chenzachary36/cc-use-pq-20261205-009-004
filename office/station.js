@@ -5,6 +5,7 @@ import { exportOutgoing, importConfirmations, issue } from './dispatch.js';
 import { exportConfirmations, importIncoming } from './intake.js';
 import { inspectDispatchQueue } from './queue-report.js';
 import { inspectNotice } from './register.js';
+import { acceptRetirement, answerRetirement, proposeRetirement } from './retirement.js';
 import { inspectPosition, inspectRoute, localAudit, verifyLedger } from './views.js';
 
 function establish(publicDirectory, privateCredentials) {
@@ -37,6 +38,9 @@ export function station(path, publicDirectory, privateCredentials, clock = Date.
     confirm: raw => importConfirmations(db, context, raw, clock()),
     route: name => inspectRoute(db, context, name),
     position: (name, sequence) => inspectPosition(db, context, name, sequence),
+    retire: (name, through) => proposeRetirement(db, context, name, through, clock()),
+    answerRetirement: raw => answerRetirement(db, context, raw, clock()),
+    acceptRetirement: raw => acceptRetirement(db, context, raw, clock()),
     notice(name, reference, revision = null) {
       const route = routeFor(context, name, 'receiver');
       return db.read(q => inspectNotice(q, route, reference, revision));

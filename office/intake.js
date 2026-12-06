@@ -5,6 +5,7 @@ import { routeState, stepRoute } from '../storage/database.js';
 import { bundle, MAX_ITEMS, readBundle } from '../transport/bundle.js';
 import { authenticateConfirmation, makeConfirmation } from '../transport/confirm.js';
 import { authenticateEnvelope, enforceArrival } from '../transport/seal.js';
+import { findRetiredInbound } from './retirement.js';
 import { register } from './register.js';
 
 function savedIncoming(context, row) {
@@ -23,8 +24,17 @@ function savedConfirmation(context, row) {
   return receipt.document;
 }
 
-function acceptPosition(q, item, now) {
+function acceptPosition(q, context, item, now) {
   const { header, route, fingerprint } = item;
+  const retired = findRetiredInbound(q, route, fingerprint);
+  if (retired) {
+    // The sealed full text was reclaimed, but the compact terminal evidence proves
+    // this exact envelope was already handled. Re-issue the original receipt instead
+    // of asking the sender to book the deleted data a second time.
+    record(q, now, route, 'retired-replay', retired.seq, fingerprint,
+      { evidence: retired.receipt_digest, outcome: retired.outcome });
+    return { replay: savedConfirmationFromRow(context, retired) };
+  }
   const old = q.get('SELECT * FROM inbound WHERE route=? AND seq=?', route.name, header.sequence);
   if (old) {
     requireThat(old.digest === fingerprint, 'sequence-conflict', 'Sequence already identifies a different envelope');
@@ -39,6 +49,16 @@ function acceptPosition(q, item, now) {
     header.sequence, fingerprint, header.previous, serialize(item.packet), now);
   record(q, now, route, 'received', header.sequence, fingerprint);
   return null;
+}
+
+function savedConfirmationFromRow(context, row) {
+  const receipt = authenticateConfirmation(context, parse(row.receipt, 'stored receipt', 4096), 'receiver');
+  requireThat(receipt.body.route === row.route && receipt.body.sequence === row.seq &&
+    receipt.body.envelope === row.digest && receipt.fingerprint === row.receipt_digest &&
+    receipt.body.outcome === row.outcome &&
+    receipt.body.receivedAt === row.arrived_at && receipt.body.decidedAt === row.decided_at,
+    'inbox-integrity', 'Stored receipt does not match the processed envelope');
+  return receipt.document;
 }
 
 function settle(q, context, route, now) {
@@ -73,9 +93,13 @@ export function importIncoming(db, context, raw, now) {
   return db.write(now, q => {
     const proofs = new Map();
     const discarded = [];
+    const replayed = [];
     for (const item of items) {
-      const previous = acceptPosition(q, item, now);
-      if (previous?.receipt) {
+      const previous = acceptPosition(q, context, item, now);
+      if (previous?.replay) {
+        proofs.set(`${item.route.name}/${item.header.sequence}`, previous.replay);
+        replayed.push({ route: item.route.name, sequence: item.header.sequence, digest: item.fingerprint });
+      } else if (previous?.receipt) {
         const receipt = savedConfirmation(context, previous);
         proofs.set(`${previous.route}/${previous.seq}`, receipt);
       } else {
@@ -89,7 +113,7 @@ export function importIncoming(db, context, raw, now) {
     // A single input can close a gap and release previously buffered items. If the
     // direct response is full, all remaining receipts are available by sequence.
     const receipts = [...proofs.values()];
-    return { buffered, discarded, moreConfirmations: receipts.length > MAX_ITEMS,
+    return { buffered, discarded, replayed, moreConfirmations: receipts.length > MAX_ITEMS,
       confirmations: bundle(context.trusted.document.network, 'confirmations', receipts.slice(0, MAX_ITEMS)) };
   });
 }
@@ -99,11 +123,18 @@ export function exportConfirmations(db, context, name, after, limit) {
   int(after, 'starting sequence');
   int(limit, 'confirmation limit', 1, MAX_ITEMS);
   return db.read(q => {
-    const filter = 'FROM inbound WHERE route=? AND seq>? AND receipt IS NOT NULL ORDER BY seq';
-    const rows = q.all(`SELECT * ${filter} LIMIT ?`, route.name, after, limit + 1);
+    // Receipts stay available after retirement: the compact archive keeps every signed
+    // terminal proof, so a lost acknowledgement can still be re-fetched by sequence.
+    const rows = q.all(`SELECT * FROM (
+        SELECT route, seq, digest, arrived_at, outcome, receipt, receipt_digest, decided_at FROM inbound
+        WHERE route=? AND seq>? AND receipt IS NOT NULL
+        UNION ALL
+        SELECT route, seq, digest, arrived_at, outcome, receipt, receipt_digest, decided_at FROM retired_inbound
+        WHERE route=? AND seq>?
+      ) ORDER BY seq LIMIT ?`, route.name, after, route.name, after, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
-    const proofs = rows.map(row => savedConfirmation(context, row));
+    const proofs = rows.map(row => savedConfirmationFromRow(context, row));
     return { confirmations: bundle(context.trusted.document.network, 'confirmations', proofs),
       next: rows.at(-1)?.seq ?? after, hasMore };
   });
@@ -111,6 +142,12 @@ export function exportConfirmations(db, context, name, after, limit) {
 
 export function intakeStatus(q, context, route, rawSequence) {
   const seq = int(rawSequence, 'sequence', 1);
+  const retired = q.get('SELECT * FROM retired_inbound WHERE route=? AND seq=?', route.name, seq);
+  if (retired) {
+    const confirmation = savedConfirmationFromRow(context, retired);
+    return { route: route.name, sequence: seq, digest: retired.digest, arrivedAt: retired.arrived_at,
+      outcome: confirmation.body.outcome, decidedAt: confirmation.body.decidedAt, retired: true };
+  }
   const row = q.get('SELECT * FROM inbound WHERE route=? AND seq=?', route.name, seq);
   if (!row) return null;
   savedIncoming(context, row);

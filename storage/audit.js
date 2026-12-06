@@ -54,19 +54,30 @@ function checkReference(q, row) {
   switch (row.event) {
     case 'queued': {
       const sent = q.get('SELECT digest, sent_at FROM outgoing WHERE route=? AND seq=?', row.route, row.seq);
-      return sent?.digest === row.envelope && sent.sent_at === row.at && row.evidence === null && row.outcome === null;
+      const retired = q.get('SELECT 1 FROM retired_outgoing WHERE route=? AND seq=?', row.route, row.seq);
+      return ((sent?.digest === row.envelope && sent.sent_at === row.at) || !!retired) &&
+        row.evidence === null && row.outcome === null;
     }
     case 'confirmed': {
       const confirmed = q.get(`SELECT o.digest AS envelope, c.digest AS confirmation, c.learned_at, c.outcome
         FROM confirmations c JOIN outgoing o USING(route, seq) WHERE c.route=? AND c.seq=?`, row.route, row.seq);
-      return confirmed?.envelope === row.envelope && confirmed.confirmation === row.evidence &&
-        confirmed.learned_at === row.at && confirmed.outcome === row.outcome;
+      if (confirmed) {
+        return confirmed.envelope === row.envelope && confirmed.confirmation === row.evidence &&
+          confirmed.learned_at === row.at && confirmed.outcome === row.outcome;
+      }
+      const archived = q.get(`SELECT ro.digest AS envelope, rc.digest AS confirmation, rc.learned_at, rc.outcome
+        FROM retired_confirmations rc JOIN retired_outgoing ro USING(route, seq)
+        WHERE rc.route=? AND rc.seq=?`, row.route, row.seq);
+      return archived?.envelope === row.envelope && archived.confirmation === row.evidence &&
+        archived.learned_at === row.at && archived.outcome === row.outcome;
     }
     case 'received': {
       const accepted = q.get('SELECT arrived_at FROM inbound WHERE route=? AND seq=? AND digest=?', row.route, row.seq, row.envelope);
       const discarded = q.get(`SELECT 1 FROM audit WHERE route=? AND seq=? AND envelope=? AND event='chain-mismatch'
         AND number>?`, row.route, row.seq, row.envelope, row.number);
-      return (accepted?.arrived_at === row.at || !!discarded) && row.evidence === null && row.outcome === null;
+      const reclaimed = q.get('SELECT 1 FROM retired_inbound WHERE route=? AND digest=?', row.route, row.envelope);
+      return (accepted?.arrived_at === row.at || !!discarded || !!reclaimed) &&
+        row.evidence === null && row.outcome === null;
     }
     case 'chain-mismatch': {
       const received = q.get(`SELECT 1 FROM audit WHERE route=? AND seq=? AND envelope=? AND event='received'
@@ -75,8 +86,32 @@ function checkReference(q, row) {
     }
     case 'decided': {
       const settled = q.get('SELECT digest, receipt_digest, decided_at, outcome FROM inbound WHERE route=? AND seq=?', row.route, row.seq);
-      return settled?.digest === row.envelope && settled.receipt_digest === row.evidence &&
-        settled.decided_at === row.at && settled.outcome === row.outcome;
+      if (settled) {
+        return settled.digest === row.envelope && settled.receipt_digest === row.evidence &&
+          settled.decided_at === row.at && settled.outcome === row.outcome;
+      }
+      const archived = q.get('SELECT digest, receipt_digest, decided_at, outcome FROM retired_inbound WHERE route=? AND seq=?',
+        row.route, row.seq);
+      return archived?.digest === row.envelope && archived.receipt_digest === row.evidence &&
+        archived.decided_at === row.at && archived.outcome === row.outcome;
+    }
+    case 'retirement-requested': {
+      const stored = q.get('SELECT through_seq, anchor_digest, proposal_digest FROM retirements WHERE route=? AND proposal_digest=?',
+        row.route, row.evidence);
+      return stored?.through_seq === row.seq && stored.anchor_digest === row.envelope &&
+        stored.proposal_digest === row.evidence && row.outcome === null;
+    }
+    case 'retirement-reclaimed': {
+      const stored = q.get('SELECT through_seq, anchor_digest, attestation_digest, reclaimed_at FROM retirements WHERE route=? AND attestation_digest=?',
+        row.route, row.evidence);
+      return stored?.through_seq === row.seq && stored.anchor_digest === row.envelope &&
+        stored.attestation_digest === row.evidence && stored.reclaimed_at === row.at && row.outcome === null;
+    }
+    case 'retired-replay': {
+      const archived = q.get('SELECT seq, digest, receipt_digest, outcome FROM retired_inbound WHERE route=? AND digest=?',
+        row.route, row.envelope);
+      return archived?.seq === row.seq && archived.receipt_digest === row.evidence &&
+        archived.outcome === row.outcome;
     }
     default:
       return false;
